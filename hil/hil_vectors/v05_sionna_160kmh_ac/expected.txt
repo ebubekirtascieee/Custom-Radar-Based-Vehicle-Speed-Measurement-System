@@ -1,0 +1,31 @@
+v05_sionna_160kmh_ac
+Sionna RT car at 160 km/h: wide Doppler spread (~400-680 Hz). Peak = strongest scatterer, not the true speed; the FPGA should match the REFERENCE result, not the true speed.
+
+PACKET (2061 B = 12 header + 2048 payload + 1 CRC)
+  header bytes  : AA 55 11 00 05 00 00 04 0C 1E 00 00
+  SYNC          : AA 55
+  VER_MODE      : 0x11  (version 1, mode 1 = CW)
+  FLAGS         : 0x00  (10 kHz direct, single frame, real-only)
+  FRAME_ID      : 5
+  SAMPLE_COUNT  : 1024
+  ADC_BITS      : 12
+  ANGLE_DEG     : 30
+  CRC8 (last B) : 0x6F   (CRC-8/SMBUS over bytes 2 .. 2059)
+  samples       : min -1839, max 1842, mean 0.7
+
+REFERENCE DSP (mean removal -> Hann -> 1024-pt FFT -> peak in bins 6..88 -> parabolic interp.)
+  peak bin            : 64            (must match exactly)
+  interpolated bin    : 64.010       (fixed-point FFT: expect within ~0.1 bin)
+  Doppler             : 625.10 Hz   (9.7656 Hz per bin)
+  speed (theta=30 deg): 158.98 km/h   (true speed 160.0 km/h)
+  peak / median SNR   : 49.8 dB
+
+EXPECTED TELEMETRY REPLY (14 B)
+  bytes      : CC 77 05 00 40 11 00 04 C8 31 00 00 01 07
+  FRAME_ID   : 5
+  SPEED_CMS  : 4416  (= 158.98 km/h)
+  PEAK_BIN_Q4: 1024  (= 64.0000)
+  PEAK_SNR_Q8: 12744
+  RANGE_CM   : 0
+  STATUS     : 0x01 (valid target)
+  SPEED_CMS, PEAK_BIN_Q4 and SNR depend on the FPGA's fixed-point maths; compare with a tolerance.

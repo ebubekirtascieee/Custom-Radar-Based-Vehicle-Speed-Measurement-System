@@ -1,0 +1,31 @@
+v04_sionna_100kmh_dc
+Same scene, no analog HPF: TX-RX leakage dominates the ADC range, car ~66 dB below it before AGC. Tests DC removal + dynamic range.
+
+PACKET (2061 B = 12 header + 2048 payload + 1 CRC)
+  header bytes  : AA 55 11 00 04 00 00 04 0C 1E 00 00
+  SYNC          : AA 55
+  VER_MODE      : 0x11  (version 1, mode 1 = CW)
+  FLAGS         : 0x00  (10 kHz direct, single frame, real-only)
+  FRAME_ID      : 4
+  SAMPLE_COUNT  : 1024
+  ADC_BITS      : 12
+  ANGLE_DEG     : 30
+  CRC8 (last B) : 0x4F   (CRC-8/SMBUS over bytes 2 .. 2059)
+  samples       : min -1842, max -1839, mean -1840.7
+
+REFERENCE DSP (mean removal -> Hann -> 1024-pt FFT -> peak in bins 6..88 -> parabolic interp.)
+  peak bin            : 40            (must match exactly)
+  interpolated bin    : 40.199       (fixed-point FFT: expect within ~0.1 bin)
+  Doppler             : 392.57 Hz   (9.7656 Hz per bin)
+  speed (theta=30 deg): 99.84 km/h   (true speed 100.0 km/h)
+  peak / median SNR   : 27.5 dB
+
+EXPECTED TELEMETRY REPLY (14 B)
+  bytes      : CC 77 04 00 D5 0A 83 02 8B 1B 00 00 01 8F
+  FRAME_ID   : 4
+  SPEED_CMS  : 2773  (= 99.83 km/h)
+  PEAK_BIN_Q4: 643  (= 40.1875)
+  PEAK_SNR_Q8: 7051
+  RANGE_CM   : 0
+  STATUS     : 0x01 (valid target)
+  SPEED_CMS, PEAK_BIN_Q4 and SNR depend on the FPGA's fixed-point maths; compare with a tolerance.

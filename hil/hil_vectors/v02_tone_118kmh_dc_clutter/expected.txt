@@ -1,0 +1,31 @@
+v02_tone_118kmh_dc_clutter
+Generator preset 02: 118.5 km/h tone (amp 0.14) + DC leakage 0.35 + 3..21 Hz clutter + AWGN 0.04. Tests DC removal and the peak search band.
+
+PACKET (2061 B = 12 header + 2048 payload + 1 CRC)
+  header bytes  : AA 55 11 00 02 00 00 04 0C 1E 00 00
+  SYNC          : AA 55
+  VER_MODE      : 0x11  (version 1, mode 1 = CW)
+  FLAGS         : 0x00  (10 kHz direct, single frame, real-only)
+  FRAME_ID      : 2
+  SAMPLE_COUNT  : 1024
+  ADC_BITS      : 12
+  ANGLE_DEG     : 30
+  CRC8 (last B) : 0x6E   (CRC-8/SMBUS over bytes 2 .. 2059)
+  samples       : min 196, max 1487, mean 723.2
+
+REFERENCE DSP (mean removal -> Hann -> 1024-pt FFT -> peak in bins 6..88 -> parabolic interp.)
+  peak bin            : 48            (must match exactly)
+  interpolated bin    : 47.711       (fixed-point FFT: expect within ~0.1 bin)
+  Doppler             : 465.92 Hz   (9.7656 Hz per bin)
+  speed (theta=30 deg): 118.50 km/h   (true speed 118.5 km/h)
+  peak / median SNR   : 35.4 dB
+
+EXPECTED TELEMETRY REPLY (14 B)
+  bytes      : CC 77 02 00 DC 0C FB 02 62 23 00 00 01 9B
+  FRAME_ID   : 2
+  SPEED_CMS  : 3292  (= 118.51 km/h)
+  PEAK_BIN_Q4: 763  (= 47.6875)
+  PEAK_SNR_Q8: 9058
+  RANGE_CM   : 0
+  STATUS     : 0x01 (valid target)
+  SPEED_CMS, PEAK_BIN_Q4 and SNR depend on the FPGA's fixed-point maths; compare with a tolerance.

@@ -1,0 +1,31 @@
+v01_tone_bin40
+Pure cosine, 0.5 full scale, exactly on FFT bin 40 (390.625 Hz). No noise, no DC. First FFT sanity check.
+
+PACKET (2061 B = 12 header + 2048 payload + 1 CRC)
+  header bytes  : AA 55 11 00 01 00 00 04 0C 1E 00 00
+  SYNC          : AA 55
+  VER_MODE      : 0x11  (version 1, mode 1 = CW)
+  FLAGS         : 0x00  (10 kHz direct, single frame, real-only)
+  FRAME_ID      : 1
+  SAMPLE_COUNT  : 1024
+  ADC_BITS      : 12
+  ANGLE_DEG     : 30
+  CRC8 (last B) : 0x0A   (CRC-8/SMBUS over bytes 2 .. 2059)
+  samples       : min -1024, max 1024, mean 0.0
+
+REFERENCE DSP (mean removal -> Hann -> 1024-pt FFT -> peak in bins 6..88 -> parabolic interp.)
+  peak bin            : 40            (must match exactly)
+  interpolated bin    : 40.000       (fixed-point FFT: expect within ~0.1 bin)
+  Doppler             : 390.63 Hz   (9.7656 Hz per bin)
+  speed (theta=30 deg): 99.35 km/h   (true speed 99.3 km/h)
+  peak / median SNR   : 105.6 dB
+
+EXPECTED TELEMETRY REPLY (14 B)
+  bytes      : CC 77 01 00 C8 0A 80 02 A2 69 00 00 01 55
+  FRAME_ID   : 1
+  SPEED_CMS  : 2760  (= 99.36 km/h)
+  PEAK_BIN_Q4: 640  (= 40.0000)
+  PEAK_SNR_Q8: 27042
+  RANGE_CM   : 0
+  STATUS     : 0x01 (valid target)
+  SPEED_CMS, PEAK_BIN_Q4 and SNR depend on the FPGA's fixed-point maths; compare with a tolerance.

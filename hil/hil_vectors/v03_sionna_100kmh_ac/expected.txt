@@ -1,0 +1,31 @@
+v03_sionna_100kmh_ac
+Sionna RT car at 100 km/h, analog HPF assumed (no leakage at the ADC). Realistic Doppler spread.
+
+PACKET (2061 B = 12 header + 2048 payload + 1 CRC)
+  header bytes  : AA 55 11 00 03 00 00 04 0C 1E 00 00
+  SYNC          : AA 55
+  VER_MODE      : 0x11  (version 1, mode 1 = CW)
+  FLAGS         : 0x00  (10 kHz direct, single frame, real-only)
+  FRAME_ID      : 3
+  SAMPLE_COUNT  : 1024
+  ADC_BITS      : 12
+  ANGLE_DEG     : 30
+  CRC8 (last B) : 0x67   (CRC-8/SMBUS over bytes 2 .. 2059)
+  samples       : min -1842, max 1789, mean -13.4
+
+REFERENCE DSP (mean removal -> Hann -> 1024-pt FFT -> peak in bins 6..88 -> parabolic interp.)
+  peak bin            : 40            (must match exactly)
+  interpolated bin    : 40.234       (fixed-point FFT: expect within ~0.1 bin)
+  Doppler             : 392.91 Hz   (9.7656 Hz per bin)
+  speed (theta=30 deg): 99.93 km/h   (true speed 100.0 km/h)
+  peak / median SNR   : 53.4 dB
+
+EXPECTED TELEMETRY REPLY (14 B)
+  bytes      : CC 77 03 00 D8 0A 84 02 69 35 00 00 01 6F
+  FRAME_ID   : 3
+  SPEED_CMS  : 2776  (= 99.94 km/h)
+  PEAK_BIN_Q4: 644  (= 40.2500)
+  PEAK_SNR_Q8: 13673
+  RANGE_CM   : 0
+  STATUS     : 0x01 (valid target)
+  SPEED_CMS, PEAK_BIN_Q4 and SNR depend on the FPGA's fixed-point maths; compare with a tolerance.
