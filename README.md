@@ -17,7 +17,7 @@ An open, modular overhead vehicle speed measurement platform combining a **2.45 
 
 ---
 
-## FPGA Signal Processing Pipeline (`XC7A35T` @ 100 MHz, 0 PLL)
+## FPGA Signal Processing Pipeline (`XC7A35T` @ 100 MHz)
 
 All 14 custom Verilog modules and 2 Vivado DSP IPs execute inside a single 100 MHz clock domain (`1 BUFGCTRL`, zero CDC FIFOs):
 
