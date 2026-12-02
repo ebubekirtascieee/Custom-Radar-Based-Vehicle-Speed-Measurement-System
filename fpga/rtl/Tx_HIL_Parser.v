@@ -4,7 +4,7 @@
 // 
 // Create Date: 27.11.2026 16:23:59
 // Design Name: FPGA_DSP_Engine
-// Module Name: tx_hil_parser
+// Module Name: Tx_HIL_Parser
 // Project Name: EE401
 // Target Devices: 
 // Tool Versions: 
@@ -20,7 +20,7 @@
 
 `timescale 1ns / 1ps
 
-module tx_hil_parser (
+module Tx_HIL_Parser (
     input  wire               clk,
     input  wire               rst,
 

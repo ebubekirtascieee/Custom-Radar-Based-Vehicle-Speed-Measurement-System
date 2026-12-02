@@ -327,7 +327,7 @@ module Main (
     wire       reply_trigger = det_done | pkt_crc_err;
     wire [7:0] reply_status  = {4'b0000, cic_active, 1'b0, pkt_crc_err, (det_done & det_target_valid)};
 
-    tx_hil_parser TX_PARSER1 (
+    Tx_HIL_Parser TX_PARSER1 (
         .clk         (clk),
         .rst         (rst),
         .send_start  (reply_trigger),

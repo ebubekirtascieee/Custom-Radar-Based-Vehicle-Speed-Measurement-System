@@ -21,7 +21,7 @@ An open, modular overhead vehicle speed measurement platform combining a **2.45 
 
 All 14 custom Verilog modules and 2 Vivado DSP IPs execute inside a single 100 MHz clock domain (`1 BUFGCTRL`, zero CDC FIFOs):
 
-1. **UART & Framing (`UART_Controller`, `HIL_Packet_Parser`, `TX_HIL_Parser`):** `921,600 bps` 8N1 `RADAR_HIL_V1` binary protocol (`SYNC = 0xAA 0x55` Host $\to$ FPGA; `SYNC = 0xCC 0x77` 14-byte reply FPGA $\to$ Host) protected by a single-cycle byte-parallel **CRC-8/SMBUS (`0x07`)** XOR tree.
+1. **UART & Framing (`UART_Controller`, `HIL_Packet_Parser`, `Tx_HIL_Parser`):** `921,600 bps` 8N1 `RADAR_HIL_V1` binary protocol (`SYNC = 0xAA 0x55` Host $\to$ FPGA; `SYNC = 0xCC 0x77` 14-byte reply FPGA $\to$ Host) protected by a single-cycle byte-parallel **CRC-8/SMBUS (`0x07`)** XOR tree.
 2. **CIC Decimator (`CIC_Decimator`):** 3-stage multiplier-free CIC ($R = 25$ for `250 kSPS` $\to$ `10 kSPS`, or bypass $R = 1$) with automatic `8/10/12/16-bit` left-shift scaling (`0 DSP48E1`).
 3. **DC Leakage Removal (`Frame_Buffer_DC_Remover`):** `1024 × 16` BRAM frame buffer (`0.5` tile) performing exact zero-divider mean subtraction triggered only upon valid CRC-8.
 4. **Dual-Set 63-Tap Symmetric FIR (`FIR_Stage_Wrapper` + `fir_lpf_63`):** `0–1 kHz` passband, `> 73 dB` stopband attenuation ($\ge 1.8\text{ kHz}$). Dynamically selects Set 0 (flat LPF) or Set 1 (inverse-$\text{sinc}^3$ CIC droop compensator) folded onto **1 DSP48E1** (`Sample Period = 32`).
