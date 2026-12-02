@@ -3,7 +3,7 @@
 An open, modular overhead vehicle speed measurement platform combining a **2.45 GHz ISM-band CW/FMCW radar architecture**, a **single-clock Xilinx Artix-7 (Digilent Basys 3) FPGA DSP engine**, a **921.6 kbps UART Hardware-in-the-Loop (HIL) testbench**, and **CARLA + NVIDIA Sionna / Computer Vision** co-simulation.
 
 * **Course:** EE 401 / EE 402 – Senior Design Project (Özyeğin University, EEE Dept., Fall '26–'27)
-* **Authors:** Ebubekir Taşcı (RF / FPGA DSP / HIL) & Salih Burak Aydoğdu (CARLA / NVIDIA Sionna / CV & ALPR)
+* **Authors:** Ebubekir Taşcı & Salih Burak Aydoğdu
 * **Supervisor:** Prof. Dr. H. Fatih Uğurdağ
 
 ---
