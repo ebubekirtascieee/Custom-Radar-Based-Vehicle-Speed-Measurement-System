@@ -17,6 +17,12 @@ An open, modular overhead vehicle speed measurement platform combining a **2.45 
 
 ---
 
+## CARLA + Sionna RT Co-Simulation and Computer Vision (`carla/`)
+
+Simulation and camera side: CARLA 0.9.16 gantry scenes, Sionna RT / physical-optics 2.45 GHz baseband synthesis, real-time `RADAR_HIL_V1` streaming to the Basys 3 (`hil_stream.py`, `hil_drive.py`), lane cueing, and Turkish ALPR with radar-informed deblurring. See [`carla/README.md`](carla/README.md).
+
+---
+
 ## FPGA Signal Processing Pipeline (`XC7A35T` @ 100 MHz)
 
 All 14 custom Verilog modules and 2 Vivado DSP IPs execute inside a single 100 MHz clock domain (`1 BUFGCTRL`, zero CDC FIFOs):

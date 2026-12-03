@@ -1,0 +1,6 @@
+__pycache__/
+car_surfaces/
+carla_mod_backup/
+tools/
+*.mp4
+*.pt
