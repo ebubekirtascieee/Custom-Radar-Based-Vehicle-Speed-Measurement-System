@@ -16,10 +16,19 @@ peak interpolation, 1/cos(theta)) to check that the speed comes back.
     python sionna_cw_frame.py --kmh 100 --pass 30 -3 --save-seq pass_100.bin
         # continuous car pass from x=30 m to x=-3 m (radar at x=-5.4 m), one frame per 102.4 ms,
         # all frames concatenated as RADAR_HIL_V1 packets + pass_100.csv ground truth -> hil_stream.py
+
+CARLA geometry (carla_geometry.py -> sionna_scene/, car mesh from car_surfaces.py):
+    python sionna_cw_frame.py --carla-scene sionna_scene --car-bp vehicle.lincoln.mkz_2020
+    python sionna_cw_frame.py --carla-scene sionna_scene --kmh 100 --pass 40 -5 --save-seq pass_100.bin
+        # radar on the gantry, the scanned car driving along the real lane centre line; --pass
+        # values are metres along the lane before (+) / after (-) the boresight aim point
 """
 import argparse
 import importlib.util
+import json
 import math
+import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -48,6 +57,14 @@ ap.add_argument("--save", help="save the last frame as a RADAR_HIL_V1 packet (bi
 ap.add_argument("--pass", dest="pass_x", type=float, nargs=2, metavar=("X_START", "X_END"),
                 help="continuous pass of one car (first --kmh) from X_START to X_END instead of random frames")
 ap.add_argument("--save-seq", help="save all frames as concatenated RADAR_HIL_V1 packets (+ .csv ground truth)")
+ap.add_argument("--carla-scene", help="scene directory from carla_geometry.py (default: Sionna's street canyon)")
+ap.add_argument("--car-bp", default="vehicle.lincoln.mkz_2020",
+                help="with --carla-scene: car mesh from car_surfaces/<bp>.npz (else Sionna's low-poly car)")
+ap.add_argument("--lane", type=int, default=0,
+                help="with --carla-scene: which lane towards the radar (0 = the one under the boresight)")
+ap.add_argument("--max-depth", type=int, default=2)
+ap.add_argument("--beam", type=float, default=40.0,
+                help="one-way half-power beamwidth of the TX/RX patches, deg (0 = isotropic)")
 args = ap.parse_args()
 
 lam = C / args.fc
@@ -55,30 +72,145 @@ theta = math.radians(args.theta)
 D = args.height / math.tan(theta)              # horizontal radar -> lane point at the nominal angle
 t = (np.arange(args.n) - args.n / 2) / args.fs  # frame time, 0 = Sionna snapshot (mid-frame)
 
-# ---------------------------------------------------------------- scene (same as sionna_doppler_test)
-scene = rt.load_scene(rt.scene.simple_street_canyon)
-scene.frequency = args.fc
 car_metal = rt.ITURadioMaterial("car-metal", "metal", thickness=0.01, scattering_coefficient=args.scatter)
-scene.edit(add=rt.SceneObject(fname=rt.scene.low_poly_car, name="car", radio_material=car_metal))
-car = scene.objects["car"]
-X_MID = 5.0                                    # car x at mid-frame for the nominal geometry
-tx_pos = np.array([X_MID - D, 0.0, args.height])
-rx_pos = tx_pos + np.array([0.0, 0.2, 0.0])    # separate RX patch 0.2 m away
-scene.tx_array = rt.PlanarArray(num_rows=1, num_cols=1, pattern="iso", polarization="V")
+if args.carla_scene:
+    # ------------------------------------------------------------ CARLA geometry around the gantry
+    sdir = Path(args.carla_scene)
+    meta = json.loads((sdir / "scene.json").read_text())
+    scene = rt.load_scene(str(sdir / "scene.xml"))
+    scene.frequency = args.fc
+    tx_pos = np.array(meta["gantry_position"])
+    args.height = meta["radar_height"]
+    bore = np.array(meta["boresight"])
+    D = args.height / math.tan(theta)
+    want = tx_pos + bore * D
+    lanes = [l for l in meta["lanes"] if l["toward_radar"]]
+    lanes.sort(key=lambda l: np.min(np.linalg.norm(np.array(l["points"])[:, :2] - want[:2], axis=1)))
+    lane = np.array(lanes[args.lane]["points"])                 # along the driving direction
+    seg = np.linalg.norm(np.diff(lane, axis=0), axis=1)
+    arc = np.r_[0.0, np.cumsum(seg)]
+    S_AIM = arc[np.argmin(np.linalg.norm(lane[:, :2] - want[:2], axis=1))]
+
+    def lane_pose(s_before):
+        """Point and unit tangent on the lane, s_before metres before the aim point."""
+        s_ = S_AIM - s_before
+        p_ = np.array([np.interp(s_, arc, lane[:, j]) for j in range(3)])
+        k = int(np.clip(np.searchsorted(arc, s_) - 1, 0, len(seg) - 1))
+        return p_, (lane[k + 1] - lane[k]) / seg[k]
+
+    aim, road_dir = lane_pose(0.0)
+    look = aim - tx_pos
+    theta_inst = math.acos(abs(look / np.linalg.norm(look) @ road_dir))
+    side = np.cross(look, [0, 0, 1])
+    rx_pos = tx_pos + 0.2 * side / np.linalg.norm(side)
+    # the car: scanned CARLA mesh (car frame, y mirrored to Sionna), one object per material
+    surf = Path(__file__).resolve().parent / "car_surfaces" / f"{args.car_bp}.npz"
+    car_parts = []                                             # (object, local vertices)
+    if surf.exists() and "mesh_v" in np.load(surf).files:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from carla_geometry import write_ply
+        d = np.load(surf)
+        mv = d["mesh_v"].astype(float) * [1, -1, 1]
+        mf = d["mesh_f"][:, ::-1]                              # mirroring flips the winding
+        mats = {0: car_metal,
+                1: rt.ITURadioMaterial("car-glass", "glass", thickness=0.005, scattering_coefficient=0.05),
+                2: rt.RadioMaterial("car-plastic", relative_permittivity=3.0, conductivity=0.005,
+                                    thickness=0.004, scattering_coefficient=0.2),
+                3: rt.RadioMaterial("car-tyre", relative_permittivity=5.0, conductivity=0.02,
+                                    thickness=0.05, scattering_coefficient=0.3)}
+        tmp = Path(tempfile.mkdtemp(prefix="carmesh_"))
+        for kind, mat in mats.items():
+            sel = d["mesh_kind"] == kind
+            if not sel.any():
+                continue
+            used, fc = np.unique(mf[sel], return_inverse=True)
+            write_ply(tmp / f"{kind}.ply", mv[used], fc.reshape(-1, 3))
+            name = f"car-{kind}"
+            scene.edit(add=rt.SceneObject(fname=str(tmp / f"{kind}.ply"), name=name, radio_material=mat))
+            car_parts.append((scene.objects[name], mv[used]))
+        CAR_REF = np.array([0.0, 0.0, float(d["centre"][2])])  # car centre (Doppler / angle reference)
+        print(f"car: {args.car_bp} mesh, {len(mf)} triangles")
+    else:
+        scene.edit(add=rt.SceneObject(fname=rt.scene.low_poly_car, name="car", radio_material=car_metal))
+        o = scene.objects["car"]
+        v0 = np.asarray(o.mi_mesh.vertex_positions_buffer()).reshape(-1, 3)
+        car_parts.append((o, v0 - [(v0[:, 0].min() + v0[:, 0].max()) / 2, (v0[:, 1].min() + v0[:, 1].max()) / 2,
+                                   v0[:, 2].min()]))
+        CAR_REF = np.array([0.0, 0.0, 0.7])
+        print(f"car: {surf.name} has no mesh (rescan with car_surfaces.py --force) -> Sionna low-poly car")
+    CAR_IDS = {o.object_id for o, _ in car_parts}
+
+    def place_car(p_, dir_):
+        """Put the car's ground-centre origin at p_, heading dir_ (Sionna frame)."""
+        yaw_ = math.atan2(dir_[1], dir_[0])
+        Rz = np.array([[math.cos(yaw_), -math.sin(yaw_), 0], [math.sin(yaw_), math.cos(yaw_), 0], [0, 0, 1]])
+        for o, vloc in car_parts:
+            o.orientation = [yaw_, 0.0, 0.0]
+            w_ = vloc @ Rz.T
+            o.position = (p_ + (w_.min(0) + w_.max(0)) / 2).tolist()   # Sionna position = AABB centre
+        return p_ + Rz @ CAR_REF
+    print(f"CARLA scene {sdir}: radar {args.height:.2f} m above the road at {np.round(tx_pos, 2).tolist()}, "
+          f"aim {D:.1f} m ahead on lane {lanes[args.lane]['lane_id']}, installation angle "
+          f"{math.degrees(theta_inst):.1f} deg")
+else:
+    # ------------------------------------------------------------ scene (same as sionna_doppler_test)
+    scene = rt.load_scene(rt.scene.simple_street_canyon)
+    scene.frequency = args.fc
+    scene.edit(add=rt.SceneObject(fname=rt.scene.low_poly_car, name="car", radio_material=car_metal))
+    car = scene.objects["car"]
+    CAR_IDS = {car.object_id}
+    X_MID = 5.0                                    # car x at mid-frame for the nominal geometry
+    tx_pos = np.array([X_MID - D, 0.0, args.height])
+    rx_pos = tx_pos + np.array([0.0, 0.2, 0.0])    # separate RX patch 0.2 m away
+    aim = np.array([X_MID, 0.0, 0.0])
+    theta_inst = theta
+
+    def place_car(x_mid, _dir=None):
+        car.position = [float(x_mid), 0.0, 0.0]
+        return np.array([float(x_mid), 0.0, 0.0])
+if args.beam > 0:
+    # patch antenna: one-way power cos^n(off-boresight) with the requested half-power beamwidth,
+    # normalised to its directivity 2(n+1), -25 dB floor behind it; boresight = local +x
+    import drjit as dr
+    import mitsuba as mi
+    N_PAT = math.log(0.5) / math.log(math.cos(math.radians(args.beam / 2)))
+    G0 = 2 * (N_PAT + 1)
+
+    def v_patch_pattern(th, ph):
+        c = dr.maximum(dr.sin(th) * dr.cos(ph), 0.0)
+        g = G0 * dr.maximum(dr.power(c, N_PAT), 10 ** (-25 / 10))
+        return mi.Complex2f(dr.sqrt(g), 0)
+
+    rt.register_antenna_pattern("patch", lambda *, polarization, polarization_model="tr38901_2":
+                                rt.PolarizedAntennaPattern(v_pattern=v_patch_pattern, polarization=polarization,
+                                                           polarization_model=polarization_model))
+    PATTERN, G_DBI = "patch", 10 * math.log10(G0)
+else:
+    PATTERN, G_DBI = "iso", 0.0
+scene.tx_array = rt.PlanarArray(num_rows=1, num_cols=1, pattern=PATTERN, polarization="V")
 scene.rx_array = scene.tx_array
-scene.add(rt.Transmitter("tx", position=tx_pos.tolist(), look_at=[X_MID, 0, 0]))
-scene.add(rt.Receiver("rx", position=rx_pos.tolist(), look_at=[X_MID, 0, 0]))
+scene.add(rt.Transmitter("tx", position=tx_pos.tolist(), look_at=aim.tolist()))
+scene.add(rt.Receiver("rx", position=rx_pos.tolist(), look_at=aim.tolist()))
 solver = rt.PathSolver()
 INVALID = 0xFFFFFFFF
 
 
 def channel(kmh, x_mid, seed):
-    """Complex baseband channel h(t) over one frame, split into static and car parts."""
+    """Complex baseband channel h(t) over one frame, split into static and car parts.
+    x_mid: car x (street canyon) or metres before the aim point along the lane (CARLA scene).
+    Returns (h_static, h_car, mean car Doppler, Doppler check, car reference point, velocity)."""
     v = kmh / 3.6
-    vel = np.array([-v, 0.0, 0.0])             # toward the radar
-    car.position = [float(x_mid), 0.0, 0.0]
-    car.velocity = vel.tolist()
-    p = solver(scene, max_depth=2, los=True, specular_reflection=True,
+    if args.carla_scene:
+        p_, dir_ = lane_pose(x_mid)
+        vel = v * dir_
+        ref = place_car(p_, dir_)
+        for o, _ in car_parts:
+            o.velocity = vel.tolist()
+    else:
+        vel = np.array([-v, 0.0, 0.0])         # toward the radar
+        ref = place_car(x_mid)
+        car.velocity = vel.tolist()
+    p = solver(scene, max_depth=args.max_depth, los=True, specular_reflection=True,
                diffuse_reflection=args.scatter > 0, refraction=False, seed=seed)
     a_re, a_im = p.a
     a = (np.asarray(a_re) + 1j * np.asarray(a_im)).reshape(-1)
@@ -96,9 +228,9 @@ def channel(kmh, x_mid, seed):
     car_pow, car_fd = [], []
     for i in np.flatnonzero(valid):
         hits = [int(o) for o in objs[:, i] if int(o) != INVALID and int(o) >= 0]
-        if car.object_id not in hits:          # leakage or road/buildings: no motion
+        if not CAR_IDS.intersection(hits):     # leakage or road/buildings: no motion
             h_static += a[i] * np.exp(-2j * np.pi * args.fc * tau[i])
-        elif hits == [car.object_id]:          # radar -> car -> radar: move the hit point with the car
+        elif len(hits) == 1:                   # radar -> car -> radar: move the hit point with the car
             p0 = verts[0, i]
             pt = p0[None, :] + vel[None, :] * t[:, None]
             r1 = np.linalg.norm(pt - tx_pos, axis=1)
@@ -112,12 +244,12 @@ def channel(kmh, x_mid, seed):
         else:                                  # car <-> road 2-bounce: Sionna's Doppler, held for the frame
             h_car += a[i] * np.exp(-2j * np.pi * args.fc * tau[i]) * np.exp(2j * np.pi * dop[i] * t)
     fd_mean = float(np.average(car_fd, weights=car_pow)) if car_pow else float("nan")
-    return h_static, h_car, fd_mean, (max(check) if check else float("nan"))
+    return h_static, h_car, fd_mean, (max(check) if check else float("nan")), ref, vel
 
 
 def digitise(h_static, h_car, rng):
     """Real-only homodyne I channel -> AGC -> N-bit ADC (sign-extended int16, as in RADAR_HIL_V1)."""
-    ptx = 1e-3 * 10 ** (args.ptx_dbm / 10)
+    ptx = 1e-3 * 10 ** ((args.ptx_dbm - G_DBI) / 10)          # conducted power; EIRP fixed
     h = h_car + (h_static if args.coupling == "dc" else 0)   # ideal analog HPF removes the static part
     x = np.real(np.sqrt(ptx) * h)
     noise_var = K_BOLTZ * 290 * 10 ** (args.nf_db / 10) * args.fs / 2
@@ -134,20 +266,20 @@ def fpga_reference(q):
     x = q.astype(float) - q.mean()
     spec = np.abs(np.fft.rfft(x * np.hanning(len(x))))
     df = args.fs / len(x)
-    f_lo = 2 * (15 / 3.6) * math.cos(theta) / lam            # search 15 .. 220 km/h
-    f_hi = 2 * (220 / 3.6) * math.cos(theta) / lam
+    f_lo = 2 * (15 / 3.6) * math.cos(theta_inst) / lam       # search 15 .. 220 km/h
+    f_hi = 2 * (220 / 3.6) * math.cos(theta_inst) / lam
     band = np.arange(int(f_lo / df), int(f_hi / df) + 1)
     k = band[np.argmax(spec[band])]
     a_, b_, c_ = np.log(spec[k - 1:k + 2] + 1e-12)
     delta = 0.5 * (a_ - c_) / (a_ - 2 * b_ + c_)
     f_pk = (k + delta) * df
     snr = 20 * np.log10(spec[k] / np.median(spec[band]))
-    return f_pk, f_pk * lam / (2 * math.cos(theta)) * 3.6, snr, spec
+    return f_pk, f_pk * lam / (2 * math.cos(theta_inst)) * 3.6, snr, spec
 
 
-print(f"fc={args.fc/1e9:.3f} GHz  H={args.height} m  theta={args.theta} deg  fs={args.fs/1e3:g} kHz  "
+print(f"fc={args.fc/1e9:.3f} GHz  H={args.height:.2f} m  theta={math.degrees(theta_inst):.1f} deg  fs={args.fs/1e3:g} kHz  "
       f"N={args.n} ({args.n/args.fs*1e3:.1f} ms)  ADC={args.adc_bits} bit  coupling={args.coupling}  "
-      f"NF={args.nf_db} dB  EIRP={args.ptx_dbm} dBm")
+      f"NF={args.nf_db} dB  EIRP={args.ptx_dbm} dBm  antenna {PATTERN} {G_DBI:.1f} dBi")
 print(f"{'true':>6} {'frame':>5} {'car x':>6} {'geo f_D':>8} {'FFT f':>8} {'fixed θ':>8} {'error':>7} "
       f"{'cam θ':>8} {'error':>7} {'SNR in':>7} {'FFT SNR':>8} {'f_D chk':>8}")
 rng = np.random.default_rng(1)
@@ -158,13 +290,15 @@ if args.pass_x:                                # one car driving through, frame 
     step = kmh / 3.6 * args.n / args.fs
     jobs = [(kmh, x, 200 + k) for k, x in enumerate(np.arange(args.pass_x[0], args.pass_x[1], -step))]
 else:                                          # independent frames around the nominal 30 deg point
-    jobs = [(kmh, X_MID + rng.uniform(-1.5, 1.5), 100 + k) for kmh in args.kmh for k in range(args.frames)]
+    x0 = 0.0 if args.carla_scene else X_MID
+    jobs = [(kmh, x0 + rng.uniform(-1.5, 1.5), 100 + k) for kmh in args.kmh for k in range(args.frames)]
 for fid, (kmh, x_mid, seed) in enumerate(jobs):
-    hs, hc, fd_geo, chk = channel(kmh, x_mid, seed=seed)
+    hs, hc, fd_geo, chk, ref, vel = channel(kmh, x_mid, seed=seed)
     q, snr_in = digitise(hs, hc, rng)
     f_pk, est, snr_fft, spec = fpga_reference(q)
     # camera-cued angle: the camera knows where the car is on the road at mid-frame
-    theta_cam = math.atan2(args.height, x_mid - tx_pos[0])
+    los = tx_pos - ref
+    theta_cam = math.acos(abs(los @ vel) / (np.linalg.norm(los) * np.linalg.norm(vel)))
     est_cam = f_pk * lam / (2 * math.cos(theta_cam)) * 3.6
     results.append((kmh, est, est_cam))
     frames.append((fid, kmh, x_mid, math.degrees(theta_cam), est, est_cam, q))
@@ -192,7 +326,7 @@ if args.save_seq:
         fc.write("frame_id,t_s,true_kmh,car_x_m,theta_cam_deg,ref_kmh_fixed_theta,ref_kmh_cam_theta\n")
         for fid, kmh, x_mid, th, est, est_cam, q_ in frames:
             fb.write(hil.pack_radar_frame(q_, frame_id=fid, fs_hz=int(args.fs), adc_bits=args.adc_bits,
-                                          angle_deg=args.theta))
+                                          angle_deg=round(math.degrees(theta_inst))))
             fc.write(f"{fid},{fid * args.n / args.fs:.4f},{kmh:.2f},{x_mid:.3f},{th:.2f},{est:.2f},{est_cam:.2f}\n")
     print(f"\nsaved {seq} ({len(frames)} packets, {seq.stat().st_size} B, "
           f"{len(frames) * args.n / args.fs:.2f} s of signal) + {seq.with_suffix('.csv')}")
@@ -200,7 +334,7 @@ if args.save_seq:
 if args.save:
     hil = load_hil()
     pkt = hil.pack_radar_frame(q, frame_id=0, fs_hz=int(args.fs), adc_bits=args.adc_bits,
-                               angle_deg=args.theta)
+                               angle_deg=round(math.degrees(theta_inst)))
     Path(args.save).write_bytes(pkt)
     print(f"\nsaved {args.save}: {len(pkt)} B RADAR_HIL_V1 packet, header {pkt[:12].hex(' ')}, CRC 0x{pkt[-1]:02X}")
 

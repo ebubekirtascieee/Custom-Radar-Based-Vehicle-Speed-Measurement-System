@@ -327,18 +327,65 @@ module Main (
     wire       reply_trigger = det_done | pkt_crc_err;
     wire [7:0] reply_status  = {4'b0000, cic_active, 1'b0, pkt_crc_err, (det_done & det_target_valid)};
 
+    // Spectrum streaming (packet C, 0xCC 0x78): opt-in per frame with
+    // RESERVED[15] of the host header.  Sent right after the telemetry packet.
+    wire [7:0] spec_tx_data;
+    wire       spec_tx_start, spec_busy, spec_sending, spec_sent;
+    wire [7:0] tel_tx_data;
+    wire       tel_tx_start;
+
+    // A reply that arrives while a spectrum packet owns the UART is held, not dropped
+    reg reply_pend;
+    reg [7:0] pend_status;
+    wire tel_send = (reply_trigger | reply_pend) & ~spec_sending;
+    always @(posedge clk) begin
+        if (rst) begin
+            reply_pend  <= 1'b0;
+            pend_status <= 8'd0;
+        end else if (reply_trigger & spec_sending) begin
+            reply_pend  <= 1'b1;
+            pend_status <= reply_status;
+        end else if (tel_send & ~tx_pkt_busy & ~tx_busy) begin
+            reply_pend  <= 1'b0;
+        end
+    end
+
+    Spectrum_Tx #(
+        .NBINS_LOG2 (7)
+    ) SPEC_TX1 (
+        .clk        (clk),
+        .rst        (rst),
+        .pwr_data   (pwr_axis_data),
+        .pwr_bin    (pwr_axis_bin),
+        .pwr_valid  (pwr_axis_tvalid),
+        .frame_done (det_done),
+        .enable     (reserved[15]),
+        .frame_id   (frame_id),
+        .go         (~tx_pkt_busy & ~reply_trigger & ~reply_pend),
+        .tx_data    (spec_tx_data),
+        .tx_start   (spec_tx_start),
+        .tx_busy    (tx_busy),
+        .tx_done    (tx_done),
+        .busy       (spec_busy),
+        .sending    (spec_sending),
+        .sent       (spec_sent)
+    );
+
+    assign tx_data  = spec_sending ? spec_tx_data : tel_tx_data;
+    assign tx_start = spec_tx_start | tel_tx_start;
+
     Tx_HIL_Parser TX_PARSER1 (
         .clk         (clk),
         .rst         (rst),
-        .send_start  (reply_trigger),
+        .send_start  (tel_send),
         .frame_id    (frame_id),
         .speed_cms   (det_speed_cms),
         .peak_bin_q4 (det_peak_bin_q4),
         .peak_snr_q8 (det_peak_snr_q8),
         .range_cm    (16'd0),
-        .status      (reply_status),
-        .tx_data     (tx_data),
-        .tx_start    (tx_start),
+        .status      (reply_pend ? pend_status : reply_status),
+        .tx_data     (tel_tx_data),
+        .tx_start    (tel_tx_start),
         .tx_busy     (tx_busy),
         .tx_done     (tx_done),
         .busy        (tx_pkt_busy),

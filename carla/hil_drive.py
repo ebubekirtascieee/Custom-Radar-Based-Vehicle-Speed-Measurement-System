@@ -34,7 +34,9 @@ import collections
 import csv
 import importlib.util
 import math
+import json
 import queue
+import socket
 import struct
 import threading
 import time
@@ -44,6 +46,7 @@ import carla
 import numpy as np
 
 import car_surfaces
+import fpga_spectrum as fspec
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("radar_hil_sender", next(p for p in (HERE.parent / "hil" / "radar_hil_sender-v4.py", HERE.parent / "radar_hil_sender-v4.py") if p.exists()))
@@ -86,6 +89,9 @@ ap.add_argument("--seconds", type=float, default=0, help="quit after this many s
 ap.add_argument("--test-keys", default="", help="comma-separated key names pressed every 0.77 s, e.g. "
                 "'tab,c,ctrl+w,backspace' (pygame names; for testing without a keyboard)")
 ap.add_argument("--screenshot", default="", help="save the window to this PNG when quitting")
+ap.add_argument("--no-spectrum", action="store_true", help="do not ask the FPGA for its spectrum packet "
+                "(older bitstreams ignore the request anyway)")
+ap.add_argument("--dash-port", type=int, default=5600, help="UDP port of hil_dashboard.py on this machine (0 = off)")
 args = ap.parse_args()
 TICK = 1.0 / args.fps                     # simulation time per tick (radar frames are cut out separately)
 
@@ -160,6 +166,7 @@ class CarModel:
 class Link:
     def __init__(self):
         self.replies = {}
+        self.spectra = {}             # fid -> (t, uint16 log2 bins, "fpga" | "model")
         self.sent = {}
         self.q = queue.Queue()
         self.stop = threading.Event()
@@ -199,6 +206,8 @@ class Link:
             if self.ser is None:                           # reference DSP stand-in
                 self.sent[fid] = t0
                 self.replies[fid] = (time.perf_counter(), reference_dsp(fid, q, angle))
+                if not args.no_spectrum:
+                    self.spectra[fid] = (time.perf_counter(), fspec.model_spectrum(q), "model")
                 continue
             self.ser.write(pkt)
             self.ser.flush()
@@ -215,21 +224,41 @@ class Link:
                 continue
             t = time.perf_counter()
             buf.extend(chunk)
-            while len(buf) >= hil.TELEM_SIZE:
-                i = buf.find(hil.SYNC_RX)
+            # two packet types: telemetry CC 77 (14 bytes) and spectrum CC 78 (variable length)
+            while len(buf) >= 2:
+                i = buf.find(b"\xCC")
                 if i < 0:
-                    del buf[:-1]
+                    buf.clear()
                     break
                 del buf[:i]
-                if len(buf) < hil.TELEM_SIZE:
+                if len(buf) < 2:
                     break
-                p = hil.parse_telemetry_packet(bytes(buf[:hil.TELEM_SIZE]))
-                if p is None:
-                    self.bad += 1
-                    del buf[:2]
-                    continue
-                del buf[:hil.TELEM_SIZE]
-                self.replies.setdefault(p["frame_id"], (t, p))
+                if buf[1] == hil.SYNC_RX[1]:
+                    if len(buf) < hil.TELEM_SIZE:
+                        break
+                    p = hil.parse_telemetry_packet(bytes(buf[:hil.TELEM_SIZE]))
+                    if p is None:
+                        self.bad += 1
+                        del buf[:1]
+                        continue
+                    del buf[:hil.TELEM_SIZE]
+                    self.replies.setdefault(p["frame_id"], (t, p))
+                elif buf[1] == fspec.SYNC_SPEC[1]:
+                    n = fspec.spectrum_len(buf)
+                    if n is None or len(buf) < n:
+                        if n is not None and n > 4096:          # nonsense length: not a real header
+                            del buf[:1]
+                            continue
+                        break
+                    r = fspec.parse_spectrum_packet(bytes(buf[:n]))
+                    if r is None:
+                        self.bad += 1
+                        del buf[:1]
+                        continue
+                    del buf[:n]
+                    self.spectra.setdefault(r[0], (t, r[1], "fpga"))
+                else:
+                    del buf[:1]
 
     def close(self):
         self.stop.set()
@@ -249,6 +278,7 @@ def reference_dsp(fid, q, theta_deg):
     kf = k + 0.5 * (a - g) / (a - 2 * b + g)
     snr = 20 * np.log10(mag[k] / np.median(mag[band]))
     return dict(frame_id=fid, speed_kmh=kf * df * LAM / (2 * c) * 3.6, snr_db=snr, target_valid=snr > 12,
+                peak_bin=float(kf),
                 rx_crc_err=False, status_raw=1)
 
 
@@ -455,6 +485,8 @@ def main():
     actors = []
     link = None
     log_rows = []
+    spectra_log = {}              # fid -> uint16 bins, saved next to the CSV log
+    dash = socket.socket(socket.AF_INET, socket.SOCK_DGRAM) if args.dash_port else None
     try:
         ego = world.spawn_actor(lib.find(args.bp), start_tf)
         actors.append(ego)
@@ -788,7 +820,8 @@ def main():
                 T = np.array([t_ for t_, _, _ in nodes])
                 q, snr_in = synth_frame(nodes, t_end, models, tx, rx, bore, q_pat, rng)
                 pkt = hil.pack_radar_frame(q, frame_id=fid & 0xFFFF, fs_hz=FS, adc_bits=12,
-                                           angle_deg=round(theta_inst))
+                                           angle_deg=round(theta_inst),
+                                           reserved=0 if args.no_spectrum else fspec.REQ_SPECTRUM)
                 link.send(fid & 0xFFFF, pkt, q, round(theta_inst))
                 # truth over exactly the radar frame, same interpolation as the radar
                 Wt = lagrange(T, np.array([t_start, (t_start + t_end) / 2, t_end]))
@@ -812,13 +845,22 @@ def main():
             t_loop = now_
 
             # newest answered frame
-            done = [f for f in frame_meta if f in link.replies and "fpga_kmh" not in frame_meta[f]]
+            t_now = time.perf_counter()
+            done = [f for f in frame_meta if f in link.replies and "fpga_kmh" not in frame_meta[f]
+                    and (args.no_spectrum or f in link.spectra or t_now - link.replies[f][0] > 0.06)]
             for f in sorted(done):
                 t_rx, p = link.replies[f]
                 m = frame_meta[f]
                 m["fpga_kmh"] = p["speed_kmh"]
                 m["valid"] = bool(p["target_valid"])
                 m["snr_fpga"] = p["snr_db"]
+                m["peak_bin"] = p.get("peak_bin", float("nan"))
+                m["theta_inst"] = round(theta_inst)
+                m["status"] = p.get("status_raw", 0)
+                sp = link.spectra.get(f)
+                m["spec_src"] = sp[2] if sp else "none"
+                if sp:
+                    spectra_log[m["fid"]] = sp[1]
                 m["latency_ms"] = (t_rx - link.sent.get(f, t_rx)) * 1e3
                 # camera-cued angle correction: FPGA used the fixed installation angle; the radar
                 # sees |radial speed|, so approaching (front) and receding (rear) cars both work
@@ -846,6 +888,16 @@ def main():
                              m["corrected_kmh"] if m["in_zone"] else float("nan")))
                 log_rows.append(m)
                 last = m
+                if dash is not None:
+                    msg = {k: (None if isinstance(v, float) and math.isnan(v) else v) for k, v in m.items()
+                           if isinstance(v, (int, float, str, bool))}
+                    msg.update(lost=max(0, fid - 3 - len(link.replies)),
+                               bad=link.bad, fake=bool(args.fake_fpga), fps=fps_ema or 0.0,
+                               bins=sp[1].tolist() if sp else None)
+                    try:
+                        dash.sendto(json.dumps(msg).encode(), ("127.0.0.1", args.dash_port))
+                    except OSError:
+                        pass
 
             # ---- draw
             qc = cam_state["q"]
@@ -949,11 +1001,16 @@ def main():
             link.close()
         if log_rows:
             keys = ["fid", "t", "true_kmh", "radial_kmh", "fpga_kmh", "corrected_kmh", "valid", "zone", "err_pct",
-                    "snr_in", "snr_fpga", "latency_ms", "dist", "cos_psi", "yaw_rate", "x", "y", "sim_dt_ms"]
+                    "snr_in", "snr_fpga", "latency_ms", "dist", "cos_psi", "yaw_rate", "x", "y", "sim_dt_ms",
+                    "peak_bin", "status", "spec_src", "theta_inst"]
             with open(args.log, "w", newline="") as f:
                 w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
                 w.writeheader()
                 w.writerows(log_rows)
+            if spectra_log:
+                fids = sorted(spectra_log)
+                np.savez_compressed(str(Path(args.log).with_suffix(".spectra.npz")), fid=np.array(fids),
+                                    bins=np.stack([spectra_log[k] for k in fids]))
             zs = collections.Counter(r.get("zone") for r in log_rows)
             print(f"{len(log_rows)} frames answered: " + ", ".join(f"{k} {v}" for k, v in zs.items()) +
                   f"; log -> {args.log}")

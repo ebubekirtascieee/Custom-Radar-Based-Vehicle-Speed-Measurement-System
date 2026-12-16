@@ -15,9 +15,14 @@ Material per patch (amplitude reflection coefficient |Gamma| at 2.45 GHz):
   tyre           0.40   within the wheel radius of a wheel centre (from the physics control)
 The wheels themselves (centre, radius, axle side) are stored too, for rotating-wheel scatterers.
 
+The same views are also meshed (organised depth-grid triangulation + vertex clustering on a 3 cm
+grid, see carla_geometry.ViewMerger) into a triangle mesh in the car frame, with the material of
+the nearest patch per face, for ray tracing the car in Sionna RT (sionna_cw_frame.py --carla-scene).
+
     python car_surfaces.py --all                       # scan every 4-wheel blueprint (cached)
     python car_surfaces.py --bp vehicle.audi.tt --show # one car + a picture of its patches
-Cache: car_surfaces/<blueprint>.npz   (pts, nrm, area, gamma, kind, wheels)
+    python car_surfaces.py --bp vehicle.lincoln.mkz_2020 --force   # rescan (adds the mesh)
+Cache: car_surfaces/<blueprint>.npz   (pts, nrm, area, gamma, kind, wheels; mesh_v, mesh_f, mesh_kind)
 """
 import argparse
 import math
@@ -29,6 +34,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 CACHE = HERE / "car_surfaces"
 VOXEL = 0.05
+MESH_CELL = 0.03
 VEHICLE_TAGS = (14, 15, 16, 17, 18, 19)      # Car, Truck, Bus, Train, Motorcycle, Bicycle
 GAMMA = {"metal": 1.0, "glass": 0.42, "plastic": 0.5, "tyre": 0.4}
 KINDS = list(GAMMA)
@@ -140,6 +146,10 @@ def scan(client, bp_id, res=640, fov=50.0, verbose=True):
         world.apply_settings(original)
     car_inv, ext, centre, wheels = meta["car_inv"], meta["ext"], meta["centre"], meta["wheels"]
 
+    from carla_geometry import ViewMerger, triangles
+    tag_car = np.full(256, -1, int)
+    tag_car[list(VEHICLE_TAGS)] = 0
+    merger = ViewMerger(centre - ext - 0.3, centre + ext + 0.3, MESH_CELL, 3 * MESH_CELL, 1)
     f = res / (2 * math.tan(math.radians(fov) / 2))
     vox_area, vox_nrm, vox_lum = {}, {}, {}
     u, v = np.meshgrid(np.arange(res), np.arange(res))
@@ -182,6 +192,9 @@ def scan(client, bp_id, res=640, fov=50.0, verbose=True):
             sat = (mx - mn) / np.maximum(mx, 1.0)
             metal_px = (lw > 0.35) | (sat > 0.35)
         to_car = car_inv @ cam_M
+        T, _ = triangles(dep.astype(np.uint8), sem.astype(np.uint8), to_car, fov, tag_car, 0.05)
+        T = T[np.all(np.abs(T.mean(1) - centre) <= ext + 0.15, axis=1)]
+        merger.add(T, np.zeros(len(T), int), to_car[:3, 3])
         pts = P[ok] @ to_car[:3, :3].T + to_car[:3, 3]
         nrm = n[ok] @ to_car[:3, :3].T
         inside = np.all(np.abs(pts - centre) <= ext + 0.15, axis=1)  # the map's parked cars are "Car" too
@@ -220,8 +233,12 @@ def scan(client, bp_id, res=640, fov=50.0, verbose=True):
         near = (np.hypot(pts[:, 0] - wx, pts[:, 2] - wz) < 1.05 * wr) & (np.abs(pts[:, 1] - wy) < 0.25)
         kind[near] = 3
     gamma = np.array([GAMMA[KINDS[k]] for k in kind])
+    from scipy.spatial import cKDTree
+    mv, mf, _ = merger.result(verbose=verbose)
+    mkind = kind[cKDTree(pts).query(mv[mf].mean(1))[1]]      # material of the nearest patch
     return dict(pts=pts, nrm=nrm, area=area, gamma=gamma, kind=kind, lum=lum, wheels=wheels,
-                extent=ext, centre=centre)
+                extent=ext, centre=centre, mesh_v=mv.astype(np.float32), mesh_f=mf.astype(np.int32),
+                mesh_kind=mkind.astype(np.int8))
 
 
 def show(model, path, title=""):
@@ -268,7 +285,7 @@ def main():
         m = scan(client, bp_id, verbose=False)
         np.savez_compressed(cache_path(bp_id), **m)
         counts = ", ".join(f"{k} {(m['kind'] == i).sum()}" for i, k in enumerate(KINDS))
-        print(f"{bp_id}: {len(m['pts'])} patches, {m['area'].sum():.1f} m^2 surface; {counts}; "
+        print(f"{bp_id}: {len(m['mesh_f'])} mesh triangles, {len(m['pts'])} patches, {m['area'].sum():.1f} m^2 surface; {counts}; "
               f"{len(m['wheels'])} wheels", flush=True)
         if args.show:
             show(m, CACHE / f"{bp_id}.png", bp_id)
