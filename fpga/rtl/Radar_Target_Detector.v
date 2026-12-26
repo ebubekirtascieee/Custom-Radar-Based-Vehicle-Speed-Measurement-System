@@ -154,7 +154,7 @@ module Radar_Target_Detector #(
 
     always @(posedge clk) begin
         if (log_vld_d1)
-            log_mem[log_bin_d1] <= log_wr_val;
+            log_mem[log_bin_d1] <= #1 log_wr_val;
     end
 
     // FSM, OS-CFAR median, shared 36-bit restoring divider, and velocity datapath
