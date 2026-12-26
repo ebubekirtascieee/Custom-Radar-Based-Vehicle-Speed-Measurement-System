@@ -38,6 +38,7 @@ import json
 import queue
 import socket
 import struct
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -74,6 +75,16 @@ ap.add_argument("--fake-fpga", action="store_true", help="no board: answer with 
 ap.add_argument("--bp", default="vehicle.lincoln.mkz_2020")
 ap.add_argument("--start", type=float, default=70.0, help="start this many m before the gantry")
 ap.add_argument("--theta", type=float, default=30.0, help="radar depression angle to the lane, deg")
+ap.add_argument("--render-scale", type=float, default=1.0, help="CARLA renders the camera at this fraction of the "
+                "window size and it is scaled up (e.g. 0.75: 2K window from a 1080p render, keeps real time)")
+ap.add_argument("--plot", action="store_true", help="show the live speed-history plot (bottom left)")
+ap.add_argument("--fullscreen", action="store_true", help="borderless fullscreen window (use with the screen's size)")
+ap.add_argument("--loop", default="", help="demo loop: comma-separated speeds in km/h, e.g. '60' or '40,60,90'; the "
+                "car drives each pass at constant speed in its lane and respawns at the start after the gantry")
+ap.add_argument("--record", default="", help="record the window to this .mp4 (ffmpeg, NVENC if available)")
+ap.add_argument("--angle", choices=["track", "fixed"], default="track",
+                help="angle sent to the FPGA per frame: track = car's actual angle to the radar (FPGA output "
+                     "is the final speed), fixed = installation angle (host corrects afterwards)")
 ap.add_argument("--beam", type=float, default=40.0, help="half-power beamwidth, deg")
 ap.add_argument("--no-wheels", action="store_true", help="no rotating-wheel scatterers")
 ap.add_argument("--no-shadow", action="store_true", help="no occlusion test (every facing patch counts)")
@@ -478,6 +489,16 @@ def main():
     q_pat = math.log(0.5) / math.log(math.cos(math.radians(args.beam / 2)))   # two-way amplitude exponent
     start_wp = lane_at(cmap, g + fwd * args.start, True) or aim_wp
     start_tf = carla.Transform(start_wp.transform.location + carla.Location(z=0.3), start_wp.transform.rotation)
+    # fixed path along the start lane (the one the radar looks at), 2 m steps up to 60 m past the
+    # gantry: the constant-speed lane keeping follows it, so the car never drifts into another lane
+    lane_path = [start_wp]
+    while len(lane_path) * 2.0 < args.start + 60:
+        nx = lane_path[-1].next(2.0)
+        if not nx:
+            break
+        same = [w for w in nx if w.lane_id == start_wp.lane_id]
+        lane_path.append((same or nx)[0])
+    lane_xy = np.array([[w.transform.location.x, w.transform.location.y] for w in lane_path])
     print(f"radar {height:.2f} m above the road, boresight on lane {aim_wp.lane_id} {d_aim:.1f} m ahead, "
           f"installation angle {theta_inst:.1f} deg (sent to the FPGA as {round(theta_inst)}), "
           f"beam {args.beam} deg")
@@ -512,8 +533,8 @@ def main():
                 actors.remove(cam_state["actor"])
             name, tf, attached, fov = VIEWS[i]
             bp = lib.find("sensor.camera.rgb")
-            bp.set_attribute("image_size_x", str(args.width))
-            bp.set_attribute("image_size_y", str(args.height))
+            bp.set_attribute("image_size_x", str(int(args.width * args.render_scale)))
+            bp.set_attribute("image_size_y", str(int(args.height * args.render_scale)))
             bp.set_attribute("fov", str(fov))
             bp.set_attribute("sensor_tick", f"{0.9 * TICK:.4f}")   # one image per tick, not per physics step
             cam = world.spawn_actor(bp, tf, attach_to=ego) if attached else world.spawn_actor(bp, tf)
@@ -537,10 +558,36 @@ def main():
 
         link = Link()
         pygame.init()
-        screen = pygame.display.set_mode((args.width, args.height))
+        screen = pygame.display.set_mode((args.width, args.height),
+                                         pygame.FULLSCREEN if args.fullscreen else 0)
+        S = args.height / 720                  # HUD was laid out for 1280x720: scale it with the window
+        def px(v):
+            return int(round(v * S))
         pygame.display.set_caption("HIL drive: CARLA -> radar baseband -> Basys 3")
-        font = pygame.font.SysFont("dejavusansmono", 18)
-        big = pygame.font.SysFont("dejavusans", 30, bold=True)
+        font = pygame.font.SysFont("dejavusansmono", px(18))
+        big = pygame.font.SysFont("dejavusans", px(30), bold=True)
+        rec = None
+        if args.record:                        # window -> ffmpeg (real-time timestamps, GPU encoder)
+            enc = (["-c:v", "h264_nvenc", "-preset", "p5", "-cq", "20"] if "h264_nvenc" in subprocess.run(
+                ["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+                   else ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"])
+            rec = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-use_wallclock_as_timestamps", "1",
+                                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{args.width}x{args.height}",
+                                    "-i", "-", *enc, "-pix_fmt", "yuv420p", "-fps_mode", "vfr", args.record],
+                                   stdin=subprocess.PIPE)
+            rec_q = queue.Queue(maxsize=4)
+            def rec_writer():
+                while True:
+                    b = rec_q.get()
+                    if b is None:
+                        break
+                    try:
+                        rec.stdin.write(b)
+                    except (BrokenPipeError, OSError):
+                        break
+            rec_thread = threading.Thread(target=rec_writer, daemon=True)
+            rec_thread.start()
+            print(f"recording the window -> {args.record}")
         clock = pygame.time.Clock()
 
         models = {}
@@ -586,7 +633,8 @@ def main():
         t_wall0 = time.perf_counter()
         n_tick = 0
         running = True
-        HELP_W = 1000
+        skipped_draw = False
+        HELP_W = px(1000)
         def draw_help():
             if not show_help:
                 return
@@ -601,14 +649,39 @@ def main():
                 "R  back to the start     Ctrl+R  record simulation (CARLA recorder)",
                 "F1  hide/show HUD     H or ?  this help     ESC  quit (writes the log)",
             ]
-            hb = pygame.Surface((HELP_W, 30 + 26 * len(help_lines)), pygame.SRCALPHA)
+            hb = pygame.Surface((HELP_W, px(30 + 26 * len(help_lines))), pygame.SRCALPHA)
             hb.fill((15, 18, 24, 225))
             hx, hy = (args.width - HELP_W) // 2, (args.height - hb.get_height()) // 2
             screen.blit(hb, (hx, hy))
             for i, t in enumerate(help_lines):
-                screen.blit(font.render(t, True, (230, 232, 238)), (hx + 16, hy + 14 + 26 * i))
+                screen.blit(font.render(t, True, (230, 232, 238)), (hx + px(16), hy + px(14 + 26 * i)))
         test_keys = [k_ for k_ in args.test_keys.split(",") if k_] if args.test_keys else []
+        loop_speeds = [float(x) for x in args.loop.split(",") if x.strip()] if args.loop else []
+        loop_i, loop_wait = 0, 0
+        def loop_start():
+            nonlocal const_kmh, t_next_end, loop_wait
+            ego.disable_constant_velocity()
+            ego.set_target_velocity(carla.Vector3D())
+            # respawn on the lane, already pointing along it (no steering transient)
+            d0 = lane_xy[min(4, len(lane_xy) - 1)] - lane_xy[0]
+            ego.set_transform(carla.Transform(start_tf.location, carla.Rotation(
+                pitch=start_tf.rotation.pitch, yaw=math.degrees(math.atan2(d0[1], d0[0])), roll=0.0)))
+            snaps.clear()
+            t_next_end = None
+            const_kmh = loop_speeds[loop_i % len(loop_speeds)]
+            loop_wait = 3                      # let the respawn settle for a few ticks
+            print(f"pass {loop_i + 1}: constant {const_kmh:.0f} km/h")   # console only: keeps the HUD clean
+        if loop_speeds:
+            loop_start()
         while running:
+            if loop_speeds:
+                if loop_wait > 0:
+                    loop_wait -= 1
+                    if loop_wait == 0:
+                        ego.enable_constant_velocity(carla.Vector3D(const_kmh / 3.6, 0, 0))
+                elif ego.get_location().distance(start_tf.location) > args.start + 30:
+                    loop_i += 1                # 30 m past the gantry: next pass
+                    loop_start()
             if test_keys and n_tick % 15 == 14:                     # scripted key presses (testing)
                 k_ = test_keys.pop(0)
                 mod = pygame.KMOD_CTRL if k_.startswith("ctrl+") else pygame.KMOD_SHIFT if k_.startswith("shift+") else 0
@@ -758,6 +831,23 @@ def main():
                 target = (-1 if (k[pygame.K_a] or k[pygame.K_LEFT]) else 0) + \
                          (1 if (k[pygame.K_d] or k[pygame.K_RIGHT]) else 0)
                 steer += (0.5 * target - steer) * 0.25
+                if const_kmh is not None and target == 0:
+                    # constant-velocity mode pushes the car along its own heading only, so without
+                    # steering it drifts off the road: follow the lane centre 10 m ahead (pure pursuit)
+                    etf = ego.get_transform()
+                    i_ = int(np.argmin(np.hypot(lane_xy[:, 0] - etf.location.x, lane_xy[:, 1] - etf.location.y)))
+                    if i_ + 5 < len(lane_xy):                   # aim 10 m ahead on the radar's lane
+                        tx_, ty_ = lane_xy[i_ + 5]
+                    else:                                       # past the path: plain lane following
+                        wp_ = cmap.get_waypoint(etf.location, project_to_road=True)
+                        nx_ = wp_.next(10.0) if wp_ else []
+                        tx_, ty_ = (nx_[0].transform.location.x, nx_[0].transform.location.y) if nx_ \
+                            else (etf.location.x + math.cos(math.radians(etf.rotation.yaw)),
+                                  etf.location.y + math.sin(math.radians(etf.rotation.yaw)))
+                    if True:
+                        err = math.atan2(ty_ - etf.location.y, tx_ - etf.location.x) - math.radians(etf.rotation.yaw)
+                        err = (err + math.pi) % (2 * math.pi) - math.pi
+                        steer = float(np.clip(0.8 * err, -0.3, 0.3))
                 ctl = carla.VehicleControl(
                     throttle=1.0 if (k[pygame.K_w] or k[pygame.K_UP]) and not pygame.key.get_mods() & pygame.KMOD_CTRL
                     else 0.0, brake=1.0 if braking else 0.0,
@@ -819,10 +909,6 @@ def main():
                     continue
                 T = np.array([t_ for t_, _, _ in nodes])
                 q, snr_in = synth_frame(nodes, t_end, models, tx, rx, bore, q_pat, rng)
-                pkt = hil.pack_radar_frame(q, frame_id=fid & 0xFFFF, fs_hz=FS, adc_bits=12,
-                                           angle_deg=round(theta_inst),
-                                           reserved=0 if args.no_spectrum else fspec.REQ_SPECTRUM)
-                link.send(fid & 0xFFFF, pkt, q, round(theta_inst))
                 # truth over exactly the radar frame, same interpolation as the radar
                 Wt = lagrange(T, np.array([t_start, (t_start + t_end) / 2, t_end]))
                 P = np.einsum("jn,jk->nk", Wt, np.stack([d[ego.id][:3, 3] for _, _, d in nodes]))
@@ -834,11 +920,22 @@ def main():
                 Ma, Mb = nodes[0][2][ego.id], nodes[-1][2][ego.id]
                 dyaw = math.degrees(math.atan2(Mb[1, 0], Mb[0, 0]) - math.atan2(Ma[1, 0], Ma[0, 0]))
                 yaw_rate = ((dyaw + 180) % 360 - 180) / (T[-1] - T[0])
+                # angle sent to the FPGA: --angle track = the car's actual angle to the radar line of
+                # sight this frame (what camera tracking provides), so the FPGA's own cos correction
+                # gives the final speed (the number on its 7-segment display); fixed = installation angle
+                if args.angle == "track":
+                    ang = min(89, round(math.degrees(math.acos(min(1.0, abs(cos_psi))))))
+                else:
+                    ang = round(theta_inst)
+                pkt = hil.pack_radar_frame(q, frame_id=fid & 0xFFFF, fs_hz=FS, adc_bits=12,
+                                           angle_deg=ang,
+                                           reserved=0 if args.no_spectrum else fspec.REQ_SPECTRUM)
+                link.send(fid & 0xFFFF, pkt, q, ang)
                 frame_meta[fid & 0xFFFF] = dict(fid=fid, t=t_end, true_kmh=speed * 3.6,
                                                radial_kmh=speed * 3.6 * cos_psi, cos_psi=cos_psi,
                                                dist=float(np.linalg.norm(tx - pm)), snr_in=snr_in,
                                                x=pm[0], y=pm[1], sim_dt_ms=(T[-1] - T[0]) * 1e3,
-                                               yaw_rate=yaw_rate)
+                                               yaw_rate=yaw_rate, angle_sent=ang)
                 fid += 1
             now_ = time.perf_counter()
             fps_ema = 1 / max(1e-6, now_ - t_loop) if fps_ema is None else 0.9 * fps_ema + 0.1 / max(1e-6, now_ - t_loop)
@@ -855,7 +952,7 @@ def main():
                 m["valid"] = bool(p["target_valid"])
                 m["snr_fpga"] = p["snr_db"]
                 m["peak_bin"] = p.get("peak_bin", float("nan"))
-                m["theta_inst"] = round(theta_inst)
+                m["theta_inst"] = m["angle_sent"]
                 m["status"] = p.get("status_raw", 0)
                 sp = link.spectra.get(f)
                 m["spec_src"] = sp[2] if sp else "none"
@@ -864,9 +961,12 @@ def main():
                 m["latency_ms"] = (t_rx - link.sent.get(f, t_rx)) * 1e3
                 # camera-cued angle correction: FPGA used the fixed installation angle; the radar
                 # sees |radial speed|, so approaching (front) and receding (rear) cars both work
-                c_inst = math.cos(math.radians(round(theta_inst)))
                 ac = abs(m["cos_psi"])
-                m["corrected_kmh"] = p["speed_kmh"] * c_inst / ac if ac > 0.25 else float("nan")
+                if args.angle == "track":                   # the FPGA already applied this frame's angle
+                    m["corrected_kmh"] = p["speed_kmh"]
+                else:
+                    c_inst = math.cos(math.radians(round(theta_inst)))
+                    m["corrected_kmh"] = p["speed_kmh"] * c_inst / ac if ac > 0.25 else float("nan")
                 # measurement zone, decided from what the camera knows (car position + heading):
                 # car moving along the radar's line of sight, not right under the gantry, and a
                 # reading above the bottom of the FPGA search band (15 km/h)
@@ -899,7 +999,14 @@ def main():
                     except OSError:
                         pass
 
-            # ---- draw
+            # ---- draw (when the loop is behind real time, e.g. a 2K window, skip every other
+            # redraw so the simulation and the FPGA frame stream stay in real time)
+            if t_wall0 + (sim_now - sim0) - time.perf_counter() < -0.5 * TICK and not skipped_draw:
+                skipped_draw = True
+                if args.seconds and sim_now - sim0 >= args.seconds:
+                    running = False
+                continue
+            skipped_draw = False
             qc = cam_state["q"]
             img = None
             while True:
@@ -911,16 +1018,19 @@ def main():
                     img = im
                     break
             if img is not None:
-                a = np.frombuffer(img.raw_data, np.uint8).reshape(img.height, img.width, 4)[:, :, 2::-1]
-                screen.blit(pygame.surfarray.make_surface(a.swapaxes(0, 1)), (0, 0))
+                # CARLA image is BGRA: wrap it without copying (make_surface on a 2K array cost ~12 ms)
+                surf_ = pygame.image.frombuffer(bytes(img.raw_data), (img.width, img.height), "BGRA")
+                if surf_.get_size() != (args.width, args.height):
+                    surf_ = pygame.transform.scale(surf_, (args.width, args.height))
+                screen.blit(surf_, (0, 0))
             true_now = 3.6 * math.sqrt(v_now.x ** 2 + v_now.y ** 2 + v_now.z ** 2)
             if time.perf_counter() < note_until:
                 t_ = big.render(note, True, (255, 255, 255))
-                bg_ = pygame.Surface((t_.get_width() + 24, t_.get_height() + 12), pygame.SRCALPHA)
+                bg_ = pygame.Surface((t_.get_width() + px(24), t_.get_height() + px(12)), pygame.SRCALPHA)
                 bg_.fill((15, 18, 24, 210))
                 x_ = (args.width - bg_.get_width()) // 2
-                screen.blit(bg_, (x_, 60))
-                screen.blit(t_, (x_ + 12, 66))
+                screen.blit(bg_, (x_, px(60)))
+                screen.blit(t_, (x_ + px(12), px(66)))
             if not show_hud:
                 draw_help()
                 pygame.display.flip()
@@ -930,26 +1040,26 @@ def main():
                 if args.seconds and sim_now - sim0 >= args.seconds:
                     running = False
                 continue
-            panel = pygame.Surface((470, 250), pygame.SRCALPHA)
+            panel = pygame.Surface((px(470), px(226)), pygame.SRCALPHA)
             panel.fill((15, 18, 24, 200))
-            screen.blit(panel, (12, 12))
-            screen.blit(big.render(f"car  {true_now:6.1f} km/h", True, (235, 235, 235)), (24, 20))
+            screen.blit(panel, (px(12), px(12)))
+            screen.blit(big.render(f"car  {true_now:6.1f} km/h", True, (235, 235, 235)), (px(24), px(20)))
             if last is not None:
                 if last["in_zone"]:
-                    screen.blit(big.render(f"radar{last['corrected_kmh']:6.1f} km/h", True, (90, 210, 120)), (24, 56))
-                    screen.blit(font.render(f"{last['err_pct']:+5.1f}%", True, (90, 210, 120)), (400, 66))
+                    screen.blit(big.render(f"radar{last['corrected_kmh']:6.1f} km/h", True, (90, 210, 120)), (px(24), px(56)))
+                    screen.blit(font.render(f"{last['err_pct']:+5.1f}%", True, (90, 210, 120)), (px(400), px(66)))
                 else:
-                    screen.blit(big.render(f"radar  ({last['zone']})", True, (150, 150, 150)), (24, 56))
+                    screen.blit(big.render(f"radar  ({last['zone']})", True, (150, 150, 150)), (px(24), px(56)))
                 med = sorted(zone_err)[len(zone_err) // 2] if zone_err else float("nan")
                 lines = [
-                    f"FPGA raw (fixed {round(theta_inst)} deg) " + (f"{last['fpga_kmh']:6.1f} km/h" if last["valid"] else "    -"),
+                    (f"FPGA (angle {last['angle_sent']} deg)  " if args.angle == "track" else f"FPGA raw (fixed {round(theta_inst)} deg) ") + (f"{last['fpga_kmh']:6.1f} km/h" if last["valid"] else "    -"),
                     f"in-zone frames {len(zone_err)}  median |err| {med:4.1f}%",
                     f"distance {last['dist']:5.1f} m   SNR in {last['snr_in']:5.1f} dB",
                     f"FPGA SNR {last['snr_fpga']:5.1f} dB   latency {last['latency_ms']:5.1f} ms",
                     f"frames {fid}  replies {len(link.replies)}  lost {max(0, fid - 3 - len(link.replies))}",
                 ]
                 for i, t in enumerate(lines):
-                    screen.blit(font.render(t, True, (210, 215, 225)), (24, 100 + 24 * i))
+                    screen.blit(font.render(t, True, (210, 215, 225)), (px(24), px(100 + 24 * i)))
             mode = "AUTOPILOT" if autopilot else ("REVERSE" if reverse else "manual")
             if manual_gear:
                 mode += f" gear {'R' if gear < 0 else 'N' if gear == 0 else gear}"
@@ -958,34 +1068,41 @@ def main():
             if recording:
                 mode += " REC"
             sim_rate = (sim_now - sim0) / max(1e-6, time.perf_counter() - t_wall0)
-            screen.blit(font.render(f"{mode}  {VIEWS[view][0]}  {fps_ema or 0:4.1f} fps  sim x{sim_rate:.2f}  "
-                                    f"{'FAKE FPGA' if args.fake_fpga else args.port}", True, (180, 185, 195)),
-                        (24, 226))
-            # speed history plot
-            W, H, X0, Y0 = 470, 150, 12, args.height - 162
-            plot = pygame.Surface((W, H), pygame.SRCALPHA)
-            plot.fill((15, 18, 24, 200))
-            screen.blit(plot, (X0, Y0))
-            if len(hist) > 1:
-                t_end = hist[-1][0]
-                ymax = max(60.0, max(h[1] for h in hist) * 1.15)
-                for idx, colr in ((1, (235, 235, 235)), (2, (255, 170, 60)), (3, (90, 210, 120))):
-                    pts = [(X0 + W - (t_end - h[0]) / 30 * W, Y0 + H - 8 - h[idx] / ymax * (H - 16))
-                           for h in hist if not math.isnan(h[idx])]
-                    for pnt in pts if idx > 1 else []:
-                        pygame.draw.circle(screen, colr, (int(pnt[0]), int(pnt[1])), 2)
-                    if idx == 1 and len(pts) > 1:
-                        pygame.draw.lines(screen, colr, False, pts, 2)
-            lx = X0 + 8
-            for word, colr in (("last 30 s:", (180, 185, 195)), ("car", (235, 235, 235)),
-                               ("FPGA raw", (255, 170, 60)), ("radar (in zone)", (90, 210, 120))):
-                surf = font.render(word, True, colr)
-                screen.blit(surf, (lx, Y0 + 4))
-                lx += surf.get_width() + 12
+            # (status line "mode / camera / fps / sim rate / port" left out of the HUD on purpose)
+            # speed history plot (off by default; plots are made from the CSV log afterwards)
+            if args.plot:
+                W, H, X0, Y0 = px(470), px(150), px(12), args.height - px(162)
+                plot = pygame.Surface((W, H), pygame.SRCALPHA)
+                plot.fill((15, 18, 24, 200))
+                screen.blit(plot, (X0, Y0))
+                if len(hist) > 1:
+                    t_end = hist[-1][0]
+                    ymax = max(60.0, max(h[1] for h in hist) * 1.15)
+                    for idx, colr in ((1, (235, 235, 235)), (2, (255, 170, 60)), (3, (90, 210, 120))):
+                        # FPGA dots more than +-15 % off the true speed (car edges, entering/leaving the
+                        # beam) are left out of the plot; they are still in the log
+                        pts = [(X0 + W - (t_end - h[0]) / 30 * W, Y0 + H - px(8) - h[idx] / ymax * (H - px(16)))
+                               for h in hist if not math.isnan(h[idx])
+                               and (idx != 2 or (h[1] > 1 and abs(h[2] - h[1]) <= 0.15 * h[1]))]
+                        for pnt in pts if idx > 1 else []:
+                            pygame.draw.circle(screen, colr, (int(pnt[0]), int(pnt[1])), max(2, px(2)))
+                        if idx == 1 and len(pts) > 1:
+                            pygame.draw.lines(screen, colr, False, pts, max(2, px(2)))
+                lx = X0 + px(8)
+                for word, colr in (("last 30 s:", (180, 185, 195)), ("car", (235, 235, 235)),
+                                   ("FPGA", (255, 170, 60)), ("radar (in zone)", (90, 210, 120))):
+                    surf = font.render(word, True, colr)
+                    screen.blit(surf, (lx, Y0 + px(4)))
+                    lx += surf.get_width() + px(12)
             screen.blit(font.render("H = all keys   TAB camera   BACKSPACE car   Ctrl+W 60 km/h   R reset   ESC quit",
-                                    True, (230, 230, 230)), (500, args.height - 26))
+                                    True, (230, 230, 230)), (px(500), args.height - px(26)))
             draw_help()
             pygame.display.flip()
+            if rec is not None:
+                try:
+                    rec_q.put_nowait(pygame.image.tobytes(screen, "RGB"))
+                except queue.Full:
+                    pass                       # encoder busy: drop this frame rather than stall the loop
 
             # real-time pacing: one tick per 51.2 ms of wall time
             lag = t_wall0 + (sim_now - sim0) - time.perf_counter()
@@ -993,8 +1110,17 @@ def main():
                 time.sleep(lag)
             if args.seconds and sim_now - sim0 >= args.seconds:
                 running = False
+        if sim0 is not None:
+            print(f"simulation ran at x{(sim_now - sim0) / max(1e-6, time.perf_counter() - t_wall0):.2f} real time, "
+                  f"display {fps_ema or 0:.1f} fps")
         if args.screenshot:
             pygame.image.save(screen, args.screenshot)
+        if rec is not None:
+            rec_q.put(None)
+            rec_thread.join(timeout=5)
+            rec.stdin.close()
+            rec.wait(timeout=30)
+            print(f"video -> {args.record}")
     finally:
         if link:
             time.sleep(0.3)
